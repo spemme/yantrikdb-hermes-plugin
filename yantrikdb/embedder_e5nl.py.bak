@@ -1,0 +1,26 @@
+"""Prefix-gecorrigeerde e5-embedder voor de YantrikDB-standbytest.
+
+De e5-familie vereist ``query: ``/``passage: ``-prefixen (modelkaart);
+de plugin-encoder stuurt ruwe tekst. Deze wrapper voegt ze toe en is
+alleen bedoeld als test-arm — beslissend t.o.v. de ruwe HF-route.
+"""
+
+from sentence_transformers import SentenceTransformer
+
+
+class E5NLPrefixEmbedder:
+    """Embedder met e5-prefixen; dim wordt door de plugin geprobed."""
+
+    def __init__(self, model_name: str = "clips/e5-small-trm-nl") -> None:
+        self.model_name = model_name
+        self._model = SentenceTransformer(model_name)
+        self._mode = "passage"
+
+    def set_mode(self, mode: str) -> None:
+        self._mode = mode if mode in ("query", "passage") else "passage"
+
+    def encode(self, text: str) -> list[float]:
+        vec = self._model.encode(
+            f"{self._mode}: {text}", show_progress_bar=False
+        )
+        return [float(x) for x in vec]
