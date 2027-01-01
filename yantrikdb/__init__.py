@@ -2065,6 +2065,9 @@ class YantrikDBMemoryProvider(MemoryProvider):
         self._scope_metadata: dict[str, Any] = {}
         self._session_id: str = ""
         self._cron_skipped: bool = False
+        # Core status channel for the write indicator (CLI-only in core;
+        # captured in initialize(), None on gateway/TUI/Desktop surfaces).
+        self._status_callback: Callable[[str], Any] | None = None
         # v0.4.4: when initialize() fails to construct the backend (e.g.
         # bundled-embedder download couldn't write to the engine's cache
         # dir), capture the reason here so system_prompt_block can surface
@@ -2597,6 +2600,15 @@ class YantrikDBMemoryProvider(MemoryProvider):
     # -- Lifecycle --------------------------------------------------------
 
     def initialize(self, session_id: str, **kwargs: Any) -> None:
+        # Status channel for the write indicator (recall reports via
+        # recall_status()). Core wires this only on the CLI surface; on
+        # gateway/TUI/Desktop the kwarg is absent and _emit_stored_memory
+        # no-ops. Captured before the cron/flush early return below, so a
+        # reused instance re-initialized on that path never keeps a stale
+        # sink. Guarded callable check mirrors the Hindsight provider.
+        self._status_callback = (
+            kwargs["status_callback"] if callable(kwargs.get("status_callback")) else None
+        )
         agent_context = kwargs.get("agent_context", "")
         platform = kwargs.get("platform", "cli")
         if agent_context in ("cron", "flush") or platform == "cron":
@@ -3552,6 +3564,20 @@ class YantrikDBMemoryProvider(MemoryProvider):
         trivial prompt) — the indicator must never show a stale count.
         """
         return self._last_recall_status
+
+    def _emit_stored_memory(self) -> None:
+        """One-line write indicator via core's status channel (CLI-only).
+
+        Counts only, never memory text. No-op without a callback (gateway,
+        TUI and Desktop never pass one); an emit failure is swallowed, so a
+        broken sink can never fail a write that already landed.
+        """
+        if self._status_callback is None:
+            return
+        try:
+            self._status_callback("🧠 YantrikDB — stored 1 memory")
+        except Exception as e:  # noqa: BLE001 - a status sink must never break a write
+            logger.debug("YantrikDB stored-memory indicator emit failed (non-fatal): %s", e)
 
     def _close_skill_window(self, key: str) -> None:
         """The turn that consumes a queued request has started: close its window.
@@ -4646,6 +4672,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
                     shared_ns, e,
                 )
         self._record_success()
+        self._emit_stored_memory()
         # The count only, never the values: the model learns that something
         # was withheld and can tell the user, without the secret re-entering
         # the transcript from here.
@@ -7748,6 +7775,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
                     },
                 )
                 self._record_success()
+                self._emit_stored_memory()
                 if src_meta:
                     self._src_binder.count("src.attached")
                     self._src_hold(ledger, client, session_id, token, resp.get("rid"), namespace, settled)

@@ -1290,6 +1290,101 @@ class TestOnPreCompress:
 
 
 class TestOnMemoryWrite:
+    def test_initialize_captures_status_callback(
+        self, provider_module, mock_client, monkeypatch,
+    ):
+        seen: list[str] = []
+
+        def _sink(line: str) -> None:
+            seen.append(line)
+
+        monkeypatch.setenv("YANTRIKDB_MODE", "http")
+        monkeypatch.setenv("YANTRIKDB_TOKEN", "ydb_test")
+        p = provider_module.YantrikDBMemoryProvider()
+        with patch.object(provider_module, "make_backend", return_value=mock_client):
+            p.initialize(
+                "sess-cap", agent_workspace="workspace", agent_identity="coder",
+                platform="cli", status_callback=_sink,
+            )
+        assert p._status_callback is _sink
+        out = p.handle_tool_call(
+            "yantrikdb_remember", {"text": "User prefers dark mode"},
+        )
+        assert json.loads(out)["stored"] is True
+        assert seen == ["🧠 YantrikDB — stored 1 memory"]
+
+    def test_initialize_drops_non_callable_status_callback(
+        self, provider_module, mock_client, monkeypatch,
+    ):
+        monkeypatch.setenv("YANTRIKDB_MODE", "http")
+        monkeypatch.setenv("YANTRIKDB_TOKEN", "ydb_test")
+        p = provider_module.YantrikDBMemoryProvider()
+        with patch.object(provider_module, "make_backend", return_value=mock_client):
+            p.initialize(
+                "sess-cap2", agent_workspace="workspace", agent_identity="coder",
+                platform="cli", status_callback="not-a-callable",
+            )
+        assert p._status_callback is None
+
+    def test_initialize_cron_path_clears_stale_callback(self, provider):
+        provider._status_callback = lambda _line: None
+        provider.initialize("sess-cron", agent_context="cron", platform="cli")
+        assert provider._status_callback is None
+        assert provider._cron_skipped is True
+
+    def test_stored_memory_indicator_emitted_on_remember(self, provider, mock_client):
+        seen: list[str] = []
+        provider._status_callback = seen.append
+        out = provider.handle_tool_call(
+            "yantrikdb_remember", {"text": "User prefers dark mode"},
+        )
+        assert json.loads(out)["stored"] is True
+        assert seen == ["🧠 YantrikDB — stored 1 memory"]
+
+    def test_no_indicator_on_idempotency_conflict(self, provider, mock_client):
+        seen: list[str] = []
+        provider._status_callback = seen.append
+        mock_client.remember.return_value = {
+            "rid": "r-existing", "idempotency_conflict": True,
+        }
+        out = provider.handle_tool_call(
+            "yantrikdb_remember",
+            {"text": "duplicate payload", "idempotency_key": "k-1"},
+        )
+        assert json.loads(out)["stored"] is False
+        assert seen == []
+
+    def test_no_indicator_without_status_callback(self, provider, mock_client):
+        provider._status_callback = None
+        out = provider.handle_tool_call(
+            "yantrikdb_remember", {"text": "User prefers dark mode"},
+        )
+        assert json.loads(out)["stored"] is True
+
+    def test_indicator_emit_failure_never_breaks_the_write(self, provider, mock_client):
+        attempts: list[str] = []
+
+        def _boom(line: str) -> None:
+            attempts.append(line)
+            raise RuntimeError("sink down")
+
+        provider._status_callback = _boom
+        out = provider.handle_tool_call(
+            "yantrikdb_remember", {"text": "User prefers dark mode"},
+        )
+        assert json.loads(out)["stored"] is True
+        assert attempts == ["🧠 YantrikDB — stored 1 memory"]
+
+    def test_stored_memory_indicator_emitted_on_mirror(self, provider, mock_client):
+        seen: list[str] = []
+        provider._status_callback = seen.append
+        provider.on_memory_write("add", "user", "Pranab likes Rust")
+        for _ in range(20):
+            if seen:
+                break
+            time.sleep(0.05)
+        assert seen == ["🧠 YantrikDB — stored 1 memory"]
+
     def test_mirrors_user_add(self, provider, mock_client):
         provider.on_memory_write("add", "user", "Pranab likes Rust")
         # wait for spawned thread
