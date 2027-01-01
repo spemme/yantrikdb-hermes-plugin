@@ -41,6 +41,15 @@ def _ensure_hermes_stubs() -> None:
         @abstractmethod
         def initialize(self, session_id: str, **kwargs: Any) -> None: ...
 
+        class _RecallStatus:  # test stub mirroring core's dataclass fields
+            def __init__(self, provider_label: str, count: int, glyph: str = "🧠") -> None:
+                self.provider_label = provider_label
+                self.count = count
+                self.glyph = glyph
+
+        def recall_status(self) -> Any:
+            return None
+
         def system_prompt_block(self) -> str:
             return ""
 
@@ -90,6 +99,7 @@ def _ensure_hermes_stubs() -> None:
             return None
 
     mp_mod.MemoryProvider = MemoryProvider
+    mp_mod.RecallStatus = MemoryProvider._RecallStatus
     sys.modules["agent.memory_provider"] = mp_mod
 
     sys.modules["tools"] = types.ModuleType("tools")

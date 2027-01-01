@@ -1057,6 +1057,73 @@ class TestSessionSwitch:
 
 
 class TestPrefetch:
+    def test_recall_status_reports_the_served_block(self, provider, mock_client):
+        mock_client.recall.side_effect = lambda query, **kw: {
+            "results": [
+                {"text": "first memory", "score": 0.9},
+                {"text": "second memory", "score": 0.8},
+                {"text": "", "score": 0.7},
+            ],
+        }
+        block = provider.prefetch("anything", session_id="sess-1")
+        assert "- first memory" in block and "- second memory" in block
+        status = provider.recall_status()
+        assert status is not None
+        assert status.provider_label == "YantrikDB"
+        assert status.count == 2
+
+    def test_recall_status_is_none_before_any_prefetch(self, provider):
+        assert provider.recall_status() is None
+
+    def test_recall_status_cleared_by_an_empty_prefetch(self, provider, mock_client):
+        mock_client.recall.side_effect = lambda query, **kw: {
+            "results": [{"text": "only memory", "score": 0.9}],
+        }
+        assert provider.prefetch("anything", session_id="sess-1")
+        assert provider.recall_status() is not None
+        assert provider.recall_status().count == 1
+        mock_client.recall.side_effect = lambda query, **kw: {"results": []}
+        assert provider.prefetch("anything else", session_id="sess-1") == ""
+        assert provider.recall_status() is None
+
+    def test_recall_status_cleared_by_early_return_prefetch(self, provider, mock_client):
+        # The clear must precede the cron/client guard: a prefetch that exits
+        # there still wipes the previous turn's count.
+        mock_client.recall.side_effect = lambda query, **kw: {
+            "results": [{"text": "only memory", "score": 0.9}],
+        }
+        assert provider.prefetch("anything", session_id="sess-1")
+        assert provider.recall_status() is not None
+        provider._client = None
+        assert provider.prefetch("anything else", session_id="sess-1") == ""
+        assert provider.recall_status() is None
+
+    def test_recall_status_cleared_by_blank_query(self, provider, mock_client):
+        mock_client.recall.side_effect = lambda query, **kw: {
+            "results": [{"text": "only memory", "score": 0.9}],
+        }
+        assert provider.prefetch("anything", session_id="sess-1")
+        assert provider.recall_status() is not None
+        assert provider.prefetch("   ", session_id="sess-1") == ""
+        assert provider.recall_status() is None
+
+    def test_recall_status_excludes_fallback_bullets(self, provider_module):
+        count = provider_module._count_recall_bullets
+        sep = provider_module._ASST_FB_SEP
+        header = provider_module._ASST_FB_HEADER
+        ellipsis = provider_module._ELLIPSIS
+        block = (
+            "- main fact one\n"
+            "- main fact two\n"
+            f"{sep}{header}\n"
+            "- [2026-01-01, assistant] earlier reply\n"
+            "- [2026-01-02, assistant] another reply\n"
+            f"{sep}- {ellipsis}\n"
+        )
+        assert count(block) == 2
+        assert count(f"- only fact\n- {ellipsis}\n") == 1
+        assert count("") == 0
+
     def test_prefetch_is_scoped_by_session_id(self, provider, mock_client):
         # #163: the memory block is recalled for the asking turn's own query, so a
         # request queued for sess-a can no longer hand sess-b a block. What stays
