@@ -1146,19 +1146,39 @@ class TestPrefetch:
         done = threading.Event()
         done.set()
         hits = [
-            {"role": "assistant", "content": "earlier reply one"},
-            {"role": "assistant", "content": "earlier reply two"},
+            {
+                "text": "earlier reply one",
+                "metadata": {"role": "assistant", "session_id": "s1", "seq": 1},
+            },
+            {
+                "text": "earlier reply two",
+                "metadata": {"role": "assistant", "session_id": "s1", "seq": 2},
+            },
         ]
         provider._asst_fb_start = lambda q, box: (
             {"hits": hits, "error": False, "done": done}, None,
         )
         block = provider.prefetch("you said earlier x?", session_id="sess-1")
-        if block:
-            status = provider.recall_status()
-            assert status is not None
-            assert status.count == 0
-        else:
-            assert provider.recall_status() is None
+        assert block  # fallback section actually served (test is not vacuous)
+        status = provider.recall_status()
+        assert status is not None
+        assert status.count == 0
+
+    def test_recall_count_under_token_cap(self, provider, mock_client):
+        # Truncation drops several memories: count only surviving hits.
+        mock_client.recall.side_effect = lambda query, **kw: {
+            "results": [
+                {"text": "a" * 400, "score": 0.9},
+                {"text": "b" * 400, "score": 0.8},
+                {"text": "c" * 400, "score": 0.7},
+            ],
+        }
+        provider._config.auto_recall_token_budget = 100  # char_cap = 400
+        block = provider.prefetch("anything", session_id="sess-1")
+        assert "- …" in block
+        status = provider.recall_status()
+        assert status is not None
+        assert status.count == 1
 
     def test_prefetch_is_scoped_by_session_id(self, provider, mock_client):
         # #163: the memory block is recalled for the asking turn's own query, so a
@@ -1388,6 +1408,18 @@ class TestOnMemoryWrite:
             {"text": "duplicate payload", "idempotency_key": "k-1"},
         )
         assert json.loads(out)["stored"] is False
+        assert seen == []
+
+    def test_no_indicator_on_idempotent_replay(self, provider, mock_client):
+        # Same-key replay writes nothing new: no "stored" line either.
+        seen: list[str] = []
+        provider._status_callback = seen.append
+        mock_client.remember.return_value = {"rid": "r-1", "idempotent": True}
+        out = provider.handle_tool_call(
+            "yantrikdb_remember",
+            {"text": "User prefers dark mode", "idempotency_key": "k-1"},
+        )
+        assert json.loads(out)["stored"] is True
         assert seen == []
 
     def test_no_indicator_without_status_callback(self, provider, mock_client):

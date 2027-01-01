@@ -1640,22 +1640,6 @@ def _format_recall_block(
     return "\n".join(lines)
 
 
-def _count_recall_bullets(block: str) -> int:
-    """Bullet lines a served recall block carries, fallback section excluded.
-
-    The block is ``_format_recall_block`` output plus, with a ledger, the
-    assistant-fallback section appended after ``_ASST_FB_SEP``. Bullets after
-    that separator are earlier replies, not recalled memories, so they never
-    inflate the core recall indicator. A token-cap truncation line ("- …")
-    left by ``_build_recall_block`` is not a memory either.
-    """
-    main, _, _extra = block.partition(_ASST_FB_SEP)
-    return sum(
-        1 for line in main.splitlines()
-        if line.startswith("- ") and line[2:].strip() not in ("", _ELLIPSIS)
-    )
-
-
 # Recall-intent cue: the message refers back to something the assistant said
 # ("you recommended…", "remind me…", "what did you say…"). Copied verbatim from the
 # design prototype. It was written after reading LongMemEval's assistant-evidence
@@ -3894,8 +3878,11 @@ class YantrikDBMemoryProvider(MemoryProvider):
             # Rough token cap: ~4 chars per token.
             char_cap = cfg.auto_recall_token_budget * 4
             if len(block) > char_cap:
-                block = block[:char_cap].rsplit("\n", 1)[0] + "\n- …"
-                served = max(served - 1, 0)
+                kept = block[:char_cap].rsplit("\n", 1)[0]
+                # Count surviving hits by the separators between them, not by
+                # dropping a blind one: the cut can drop several memories.
+                served = kept.count("\n- ") + (1 if kept.startswith("- ") else 0)
+                block = kept + "\n- …"
         if count_out is not None:
             count_out.clear()
             count_out.append(served)
