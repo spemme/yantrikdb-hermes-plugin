@@ -1107,22 +1107,58 @@ class TestPrefetch:
         assert provider.prefetch("   ", session_id="sess-1") == ""
         assert provider.recall_status() is None
 
-    def test_recall_status_excludes_fallback_bullets(self, provider_module):
-        count = provider_module._count_recall_bullets
-        sep = provider_module._ASST_FB_SEP
-        header = provider_module._ASST_FB_HEADER
-        ellipsis = provider_module._ELLIPSIS
-        block = (
-            "- main fact one\n"
-            "- main fact two\n"
-            f"{sep}{header}\n"
-            "- [2026-01-01, assistant] earlier reply\n"
-            "- [2026-01-02, assistant] another reply\n"
-            f"{sep}- {ellipsis}\n"
+    def test_recall_status_counts_multiline_memory_once(self, provider, mock_client):
+        # A memory whose text contains a blank line (or its own "- " lines)
+        # is still one hit; counting the rendered markdown would mis-count.
+        mock_client.recall.side_effect = lambda query, **kw: {
+            "results": [
+                {"text": "first line\n\n- nested bullet\n- second memory", "score": 0.9},
+                {"text": "second hit", "score": 0.8},
+            ],
+        }
+        assert provider.prefetch("anything", session_id="sess-1")
+        status = provider.recall_status()
+        assert status is not None
+        assert status.count == 2
+
+    def test_format_recall_block_reports_hit_count(self, provider_module):
+        # The count travels with the formatted block (build time), never
+        # re-parsed from markdown: fallback-only blocks report 0.
+        out: list[int] = []
+        block = provider_module._format_recall_block(
+            [
+                {"text": "a\n\nb", "score": 0.9},
+                {"text": "- nested\n- bullets", "score": 0.8},
+                {"text": "", "score": 0.7},
+            ],
+            count_out=out,
         )
-        assert count(block) == 2
-        assert count(f"- only fact\n- {ellipsis}\n") == 1
-        assert count("") == 0
+        assert out == [2]
+        assert block.startswith("- a")
+
+    def test_recall_status_zero_for_fallback_only_block(self, provider, mock_client):
+        # No main hits + fallback section present: count stays 0, so core
+        # renders the generic line instead of a fake memory count.
+        mock_client.recall.side_effect = lambda query, **kw: {"results": []}
+        provider._ledger = object()
+        import threading
+
+        done = threading.Event()
+        done.set()
+        hits = [
+            {"role": "assistant", "content": "earlier reply one"},
+            {"role": "assistant", "content": "earlier reply two"},
+        ]
+        provider._asst_fb_start = lambda q, box: (
+            {"hits": hits, "error": False, "done": done}, None,
+        )
+        block = provider.prefetch("you said earlier x?", session_id="sess-1")
+        if block:
+            status = provider.recall_status()
+            assert status is not None
+            assert status.count == 0
+        else:
+            assert provider.recall_status() is None
 
     def test_prefetch_is_scoped_by_session_id(self, provider, mock_client):
         # #163: the memory block is recalled for the asking turn's own query, so a

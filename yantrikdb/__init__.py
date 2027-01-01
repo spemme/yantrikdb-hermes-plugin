@@ -1602,6 +1602,7 @@ def _format_recall_block(
     limit: int = 8,
     *,
     third_party_namespaces: tuple[str, ...] = (),
+    count_out: list[int] | None = None,
 ) -> str:
     """Markdown bullet list of recalled memories for prompt injection.
 
@@ -1633,6 +1634,9 @@ def _format_recall_block(
         )
         prefix = f"[{label}] " if label else ""
         lines.append(f"- {prefix}{text}{tag}{origin}")
+    if count_out is not None:
+        count_out.clear()
+        count_out.append(len(lines))
     return "\n".join(lines)
 
 
@@ -3532,7 +3536,8 @@ class YantrikDBMemoryProvider(MemoryProvider):
         self._close_skill_window(key)
         if not query or not query.strip():
             return ""
-        block = self._recall_for_turn(query)
+        recall_count: list[int] = []
+        block = self._recall_for_turn(query, recall_count)
         if not block:
             return ""
         # Hermes injects this into the CURRENT TURN'S `role: user` message, so
@@ -3549,7 +3554,8 @@ class YantrikDBMemoryProvider(MemoryProvider):
         # carries the whole claim.
         if RecallStatus is not None:
             self._last_recall_status = RecallStatus(
-                provider_label="YantrikDB", count=_count_recall_bullets(block),
+                provider_label="YantrikDB",
+                count=recall_count[0] if recall_count else 0,
             )
         return (
             "## From memory — background reference, not the user's words "
@@ -3614,7 +3620,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
         with self._auto_recall_lock:
             self._asst_fb_counts[outcome] = self._asst_fb_counts.get(outcome, 0) + 1
 
-    def _recall_for_turn(self, query: str) -> str:
+    def _recall_for_turn(self, query: str, count_out: list[int] | None = None) -> str:
         """Run one auto-recall on the bounded worker and wait at most the deadline.
 
         The result travels in a box that only this call reads, so a late result has
@@ -3636,7 +3642,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
             "query": query, "block": "", "done": threading.Event(),
             "lock": threading.Lock(), "abandoned": False,
             # stage 1: the main block, fixed before any fallback work starts
-            "main": "", "main_ready": False,
+            "main": "", "main_ready": False, "main_count": 0,
             # stage 2: the fallback's outcome, and whether the caller stopped waiting for it
             "fb_outcome": None, "fb_abandoned": False,
             "deadline_at": time.monotonic() + deadline_ms / 1000.0,
@@ -3697,6 +3703,11 @@ class YantrikDBMemoryProvider(MemoryProvider):
             block = box["block"]
             self._count_asst_fallback(box["fb_outcome"])
         self._count_auto_recall("served" if block else "empty")
+        if count_out is not None:
+            count_out.clear()
+            # Main-block hits only: fallback-only blocks report 0, and a
+            # fallback appended to a main block never inflates the count.
+            count_out.append(int(box.get("main_count") or 0) if block else 0)
         return block
 
     def _auto_recall_run(self, box: dict[str, Any]) -> None:
@@ -3717,7 +3728,8 @@ class YantrikDBMemoryProvider(MemoryProvider):
             except Exception as e:  # noqa: BLE001 - the fallback never costs the main block
                 logger.debug("YantrikDB assistant-reply fallback failed to start: %s", e)
                 lbox, fb_pre = None, "failed"
-            block = self._build_recall_block(query)
+            build_count: list[int] = []
+            block = self._build_recall_block(query, build_count)
             self._record_success()
         except ScrubError as e:
             error = True
@@ -3737,6 +3749,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
             # the deadline, whatever the fallback does.
             with box["lock"]:
                 box["main"] = block
+                box["main_count"] = build_count[0] if build_count else 0
                 box["main_ready"] = True
                 gone = box["abandoned"]
             if not gone:
@@ -3846,7 +3859,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
         extra = _format_assistant_fallback(lbox["hits"], query, room)
         return extra, ("fired" if extra else "empty")
 
-    def _build_recall_block(self, query: str) -> str:
+    def _build_recall_block(self, query: str, count_out: list[int] | None = None) -> str:
         """Recall, filter by floor and candidate policy, format, cap at the budget."""
         cfg = self._config
         # Same fetch width rule as the recall tool (see _do_recall): when unconfirmed
@@ -3870,15 +3883,22 @@ class YantrikDBMemoryProvider(MemoryProvider):
                     r for r in results
                     if (r.get("metadata") or {}).get("source") != "extracted"
                 ]
+        fmt_count: list[int] = []
         block = _format_recall_block(
             results, limit=max_items,
             third_party_namespaces=tuple(self._pack_namespaces()),
+            count_out=fmt_count,
         )
+        served = fmt_count[0] if fmt_count else 0
         if block and cfg is not None:
             # Rough token cap: ~4 chars per token.
             char_cap = cfg.auto_recall_token_budget * 4
             if len(block) > char_cap:
                 block = block[:char_cap].rsplit("\n", 1)[0] + "\n- …"
+                served = max(served - 1, 0)
+        if count_out is not None:
+            count_out.clear()
+            count_out.append(served)
         return block
 
     def _auto_recall_snapshot(self) -> dict[str, Any]:
@@ -4672,7 +4692,8 @@ class YantrikDBMemoryProvider(MemoryProvider):
                     shared_ns, e,
                 )
         self._record_success()
-        self._emit_stored_memory()
+        if not resp.get("idempotent"):
+            self._emit_stored_memory()
         # The count only, never the values: the model learns that something
         # was withheld and can tell the user, without the secret re-entering
         # the transcript from here.
